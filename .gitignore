@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+.env
+venv/
+.venv/
+*.log
+.DS_Store
+Junya_trading/data/decisions.jsonl
+Junya_trading/data/status.json
