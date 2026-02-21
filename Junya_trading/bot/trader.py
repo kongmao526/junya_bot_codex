@@ -37,19 +37,22 @@ class Trader:
         status.balance = balance
         status.positions = [p.to_dict() for p in positions]
 
-        ind_1d = compute_indicators(self.exchange.get_ohlcv(self.symbol, "1d", limit=240))
         ind_1h = compute_indicators(self.exchange.get_ohlcv(self.symbol, "1h", limit=240))
         ind_5m = compute_indicators(self.exchange.get_ohlcv(self.symbol, "5m", limit=240))
 
+        order_executed = False
         if positions:
-            self._handle_exit(status, positions[0], ind_1h, ind_5m)
+            order_executed = self._handle_exit(status, positions[0], ind_1h, ind_5m)
         else:
-            self._handle_entry(status, ind_1d, ind_1h, ind_5m)
+            # 1D indicators are only required for entry decision.
+            ind_1d = compute_indicators(self.exchange.get_ohlcv(self.symbol, "1d", limit=240))
+            order_executed = self._handle_entry(status, ind_1d, ind_1h, ind_5m)
 
-        # Refresh after order execution to keep interval logic and status aligned.
-        latest_positions = self.exchange.get_positions(self.symbol)
-        status.balance = self.exchange.get_balance()
-        status.positions = [p.to_dict() for p in latest_positions]
+        # Refresh runtime state only when an order was executed.
+        if order_executed:
+            latest_positions = self.exchange.get_positions(self.symbol)
+            status.balance = self.exchange.get_balance()
+            status.positions = [p.to_dict() for p in latest_positions]
 
         self._persist_runtime_state(status)
 
@@ -77,7 +80,7 @@ class Trader:
 
         return Path(self.decisions_path)
 
-    def _handle_entry(self, status, ind_1d, ind_1h, ind_5m) -> None:
+    def _handle_entry(self, status, ind_1d, ind_1h, ind_5m) -> bool:
         decision = self.ai.get_entry_decision(
             self.symbol,
             ind_1d,
@@ -94,7 +97,7 @@ class Trader:
 
         action = decision.get("action", "WAIT")
         if action not in {"OPEN_LONG", "OPEN_SHORT"}:
-            return
+            return False
 
         ticker = self.exchange.fetch_ticker(self.symbol)
         last_price = float(ticker.get("last") or ind_5m["price"])
@@ -104,13 +107,13 @@ class Trader:
         usdt_to_use = status.balance * ratio
         if usdt_to_use <= 0:
             self.telegram.send_message("开仓取消: 余额不足或资金比例无效。")
-            return
+            return False
 
         raw_amount = usdt_to_use * lev / max(last_price, 1e-9)
         amount = self.exchange.normalize_amount(self.symbol, raw_amount)
         if amount <= 0:
             self.telegram.send_message("开仓取消: 计算后下单数量无效。")
-            return
+            return False
         side = "buy" if action == "OPEN_LONG" else "sell"
 
         self.exchange.set_leverage(lev, self.symbol)
@@ -121,8 +124,9 @@ class Trader:
             f"开仓执行: {action} amount={amount:.4f} price={last_price:.2f} "
             f"SL={decision.get('stop_loss')} TP={decision.get('take_profit')} order={order}"
         )
+        return True
 
-    def _handle_exit(self, status, position, ind_1h, ind_5m) -> None:
+    def _handle_exit(self, status, position, ind_1h, ind_5m) -> bool:
         decision = self.ai.get_exit_decision(
             self.symbol,
             ind_1h,
@@ -136,13 +140,14 @@ class Trader:
         self.telegram.send_message(f"AI 平仓决策: {decision}")
 
         if decision.get("action") != "CLOSE":
-            return
+            return False
 
         result = self.exchange.close_position(self.symbol, position.side, position.amount)
         status.last_exit_ts = int(datetime.now(timezone.utc).timestamp())
         self.telegram.send_message(
             f"平仓执行: side={position.side} amount={position.amount} result={result}"
         )
+        return True
 
     @staticmethod
     def _to_ratio(raw: str, fallback: str) -> float:
